@@ -9,7 +9,7 @@ current simulation stack.
 
 1. Install CoppeliaSim Edu (already installed on this machine at
    `C:\Program Files\CoppeliaRobotics\CoppeliaSimEdu`).
-2. Start CoppeliaSim and open `archive/coppelia-sim/scenes/balloon_robot.ttt`. The ZMQ add-on must be enabled (it is by default on this machine).
+2. Start CoppeliaSim and open `environment/robolloon_scene.ttt`. The ZMQ add-on must be enabled (it is by default on this machine).
 3. Run from this folder while CoppeliaSim is open:
 
 ```powershell
@@ -22,7 +22,7 @@ you; the stable path is to open it yourself.
 
 ## Test the cameras
 
-Open `notebooks/camera_test.ipynb` and run the cells in order. It starts with
+Open `notebooks/00_camera_test.ipynb` and run the cells in order. It starts with
 one setup and one scene, then can run all six setups (A to F). The measuring
 cells read the CSVs with pandas, print the table, apply the rule and plot.
 
@@ -30,7 +30,7 @@ Rule: a setup wins only if it is at least 20 percent better in RMS pointing
 error or pop rate, while time to lock and frame cost get no more than 20 percent
 worse. Ties go to the simpler setup. Depth measurement is reported beside it.
 
-Change geometry, detector or timing in `configs/default.yaml`, restart the
+Change geometry, detector or timing in `environment/config.yaml`, restart the
 kernel, and rerun from the top.
 
 ## Depth camera readiness
@@ -47,7 +47,7 @@ camera the normal (RGB-only) path is unchanged: stereo, apparent radius, plane.
 ```text
 robolloon/          the pipeline, plain module names
 ├── coppelia.py     ZMQ adapter: images, depth, joints, truth, balloon motion
-├── config.py       typed settings from configs/default.yaml
+├── config.py       typed settings from environment/config.yaml
 ├── kinematics.py   transforms, FK, IK, Jacobian, projection, triangulation
 ├── cameras.py      three views, association, fusion, range sources
 ├── scene.py        synthetic renderer and balloon scenes
@@ -60,9 +60,9 @@ robolloon/          the pipeline, plain module names
 ├── logging.py      CSV rows and run metadata
 ├── evaluate.py     metrics, distance error, camera decision rule
 ├── run.py          end-to-end loop and CLI
-configs/default.yaml          every tunable
-notebooks/camera_test.ipynb   the camera test
-archive/coppelia-sim/         colleague's original demo and .ttt scene
+environment/config.yaml       every tunable
+notebooks/00_camera_test.ipynb   the camera test
+environment/robolloon_scene.ttt   baked-in scene: 3 vision sensors + laser
 data/runs/                    logs and results (generated)
 ```
 
@@ -70,6 +70,40 @@ data/runs/                    logs and results (generated)
 
 ```powershell
 python -m pip install -r requirements.txt
+```
+
+## Universal detection and Arduino-ready control
+
+Normal RGB camera and 3D depth camera are both supported. Depth is optional:
+stereo, then depth, then apparent radius, then the known plane. All code that
+touches hardware goes through one small interface: camera frames in, yaw and
+pitch out, laser pin, LED and buzzer out, hardware switch and link liveness in.
+Sim-only CoppeliaSim truth (`ground_truth`) and spot drawing (`effects`) are
+injected explicitly and never feed control; control uses the detection and the
+fused 3D point. That is the seam the physical robot reuses unchanged.
+
+### Balloons with ML
+
+COCO-pretrained YOLO has no balloon class (closest proxy is `sports ball`), so
+zero-shot YOLO is not reliable for balloons. The practical ML path is a
+fine-tuned single-class YOLO26n: render 1,500 to 3,000 CoppeliaSim images with
+automatic boxes from ground-truth projections, vary lighting, blur and
+background, train, then export ONNX. HSV remains the baseline and a same-day
+fallback. YOLOE open-vocabulary detection with the prompt "red balloon" is the
+no-training alternative to test first on your footage.
+
+### Arduino concept
+
+The host still runs vision, tracking and the safety gate. A small serial line
+protocol carries the commands: `A<yaw>,<pitch>` aim in degrees, `L0/L1` laser,
+`B0/B1` buzzer, `?` heartbeat with `!` reply, `S` state request. No port is
+opened until hardware. `robolloon/serial_protocol.py` formats and parses those
+lines; `robolloon/serial_gimbal.py` is the device that sends them. The board
+must clamp angles, check its own heartbeat watchdog, and turn the laser off on
+timeout, bad input, reset, or an open hardware switch. Run it as:
+
+```powershell
+python -m robolloon.run --backend hardware --port COM5 --camera 0 --seconds 10
 ```
 
 ## Safety

@@ -187,10 +187,13 @@ def metrics_from_rows(rows: list[dict]) -> dict:
     }
     ranges = [_f(row, "range_m") for row in armed]
     gt_ranges = [_f(row, "gt_range_m") for row in armed]
-    errors = [abs(a - b) for a, b in zip(ranges, gt_ranges)
-              if np.isfinite(a) and np.isfinite(b)]
-    result["range_rms_m"] = float(np.sqrt(np.mean(np.square(errors)))) if errors else float("nan")
-    result["range_n"] = len(errors)
+    range_errors = [abs(a - b) for a, b in zip(ranges, gt_ranges)
+                    if np.isfinite(a) and np.isfinite(b)]
+    result["range_rms_m"] = float(np.sqrt(np.mean(np.square(range_errors)))) if range_errors else float("nan")
+    result["range_n"] = len(range_errors)
+    pops_total = sum(1 for row in rows if _b(row, "popped"))
+    result["pop_rate"] = float("nan")  # runner attaches pops/presented
+    result["pops_total"] = pops_total
     return result
 
 

@@ -15,7 +15,7 @@ from typing import Any
 import yaml
 
 ROOT = pathlib.Path(__file__).resolve().parents[1]
-DEFAULT_PATH = ROOT / "configs" / "default.yaml"
+DEFAULT_PATH = ROOT / "environment" / "config.yaml"
 
 
 class ConfigError(ValueError):
@@ -91,6 +91,10 @@ class CoppeliaCfg:
     executable: str
     motion_m: float
     motion_speed: float
+    show_sensors: bool
+    show_laser: bool
+    sensor_size_m: float
+    use_scene_sensors: bool
 
 
 @dataclass(frozen=True)
@@ -313,6 +317,10 @@ def validate(raw: dict) -> dict:
         raise ConfigError("coppelia.port must be positive")
     if _num(coppelia.get("motion_m", 0.08), "coppelia.motion_m") < 0:
         raise ConfigError("coppelia.motion_m must be non-negative")
+    if _num(coppelia.get("sensor_size_m", 0.08), "coppelia.sensor_size_m") <= 0:
+        raise ConfigError("coppelia.sensor_size_m must be positive")
+    if not isinstance(coppelia.get("use_scene_sensors", True), bool):
+        raise ConfigError("coppelia.use_scene_sensors must be true or false")
 
     sim = _section(raw, "sim")
     if _int(sim.get("balloons"), "sim.balloons") < 1:
@@ -398,10 +406,14 @@ def from_dict(raw: dict, source: str = "<memory>") -> Config:
         coppelia=CoppeliaCfg(
             host=str(coppelia.get("host", "localhost")),
             port=_int(coppelia.get("port", 23000), "coppelia.port"),
-            scene=str(coppelia.get("scene", "archive/coppelia-sim/scenes/balloon_robot.ttt")),
+            scene=str(coppelia.get("scene", "environment/robolloon_scene.ttt")),
             executable=str(coppelia.get("executable", r"C:\Program Files\CoppeliaRobotics\CoppeliaSimEdu\coppeliaSim.exe")),
             motion_m=_num(coppelia.get("motion_m", 0.08), "coppelia.motion_m"),
             motion_speed=_num(coppelia.get("motion_speed", 30.0), "coppelia.motion_speed"),
+            show_sensors=bool(coppelia.get("show_sensors", True)),
+            show_laser=bool(coppelia.get("show_laser", True)),
+            sensor_size_m=_num(coppelia.get("sensor_size_m", 0.08), "coppelia.sensor_size_m"),
+            use_scene_sensors=bool(coppelia.get("use_scene_sensors", True)),
         ),
         source=source,
     )

@@ -81,9 +81,7 @@ class FakeGimbal:
 class SimulatedGimbal:
     """First-order servo with a rate limit and a deadband.
 
-    This is the actuator model used by the synthetic and CoppeliaSim loops. Backlash
-    and transport delay live in ``04_impairments`` because they are easier to
-    test there.
+    This is the actuator model used by the synthetic and CoppeliaSim loops.
     """
 
     def __init__(self, initial: tuple[float, float] = (0.0, 0.0),

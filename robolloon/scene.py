@@ -1,9 +1,9 @@
 """Analytic scene, synthetic rendering and ground truth.
 
-This is a small, deterministic stand-in for Webots. It is not photorealistic,
+This is a small, deterministic stand-in for CoppeliaSim. It is not photorealistic,
 but it is geometrically honest: perspective, resolution, occlusion by the arm,
 motion blur when a camera moves, the laser spot and exact boxes all come from
-the same 3D scene. That makes the camera comparison meaningful before Webots is
+the same 3D scene. That makes the camera comparison meaningful before CoppeliaSim is
 installed, and it gives the test suite a backend that runs anywhere.
 """
 

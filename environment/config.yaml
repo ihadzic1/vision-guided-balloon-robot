@@ -10,7 +10,9 @@ frame:
   fps_target: 30
 
 # Three views are modelled. One, two or three may be enabled at once.
-# They are created as vision sensors inside the CoppeliaSim scene.
+# The vision sensors are baked into the CoppeliaSim scene (environment/robolloon_scene.ttt).
+# For fixed views the scene pose is the truth and is adopted at prepare();
+# this file then only sets the fallback for newly created sensors.
 views:
   external:
     enabled: true
@@ -18,7 +20,7 @@ views:
     width: 640
     height: 480
     fov_deg: 55
-    position: [-1.40, -0.10, 0.55]
+    position: [-0.85, -0.55, 0.95]
     look_at: [1.00, 0.00, 0.45]
     depth_enabled: true
   mast:
@@ -36,7 +38,7 @@ views:
     width: 640
     height: 480
     fov_deg: 70
-    offset: [0.03, 0.02, 0.00]
+    offset: [0.25, 0.00, 0.00]
     depth_enabled: false
 
 fusion:
@@ -92,7 +94,11 @@ sim:
 coppelia:
   host: localhost
   port: 23000
-  scene: archive/coppelia-sim/scenes/balloon_robot.ttt
+  scene: environment/robolloon_scene.ttt
   executable: "C:\\Program Files\\CoppeliaRobotics\\CoppeliaSimEdu\\coppeliaSim.exe"
   motion_m: 0.08
   motion_speed: 30.0
+  show_sensors: true
+  show_laser: true
+  sensor_size_m: 0.08
+  use_scene_sensors: true

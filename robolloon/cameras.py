@@ -145,6 +145,12 @@ def estimate_target(primary: Observation, observations: dict[str, list[Observati
     if primary.view not in rig.views:
         raise KeyError(f"unknown view {primary.view!r}")
     primary_ray = rig.ray(primary.view, primary.u, primary.v, q, geo)
+    origin, direction = primary_ray
+    if cfg.fusion.range_mode == "depth" and primary.depth_m is not None:
+        depth = float(primary.depth_m)
+        if cfg.fusion.depth_min_m <= depth <= cfg.fusion.depth_max_m:
+            return FusedTarget(point=origin + depth * direction, views=(primary.view,),
+                               residual=0.0, baseline_deg=0.0, range_source="depth")
     candidates: list[tuple[kin.Triangulation, Observation]] = []
     for name in _fixed_views(rig, primary.view, cfg):
         for other in observations.get(name, []):

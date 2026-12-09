@@ -1,7 +1,6 @@
 """Balloon detection: HSV baseline, YOLO adapter, detector dispatch.
 
-The HSV detector is the ported, tested baseline from the archived CoppeliaSim
-demo. It answers "what does classical colour vision get us" before any training,
+The HSV detector is the baseline from the original CoppeliaSim demo. It answers "what does classical colour vision get us" before any training,
 and it gives the camera study a detector that is identical for every view.
 
 The Ultralytics adapter lives here too, because it is only a thin translation

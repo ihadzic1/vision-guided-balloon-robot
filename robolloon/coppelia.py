@@ -1,6 +1,6 @@
 """CoppeliaSim backend for Robolloon.
 
-The archived scene is opened over the ZMQ remote API. The Python pipeline never
+The scene in ``environment/robolloon_scene.ttt`` is opened over the ZMQ remote API. The Python pipeline never
 sees simulator handles: this module gives it frames, joint angles and ground
 truth through the same interfaces as the synthetic backend.
 
@@ -80,6 +80,14 @@ def connect(cfg, launch: bool = False, headless: bool = True):
     for _ in range(20):
         client = RemoteAPIClient(host=cfg.coppelia.host, port=cfg.coppelia.port)
         try:
+            import zmq
+
+            client.socket.setsockopt(zmq.RCVTIMEO, 8000)
+            client.socket.setsockopt(zmq.SNDTIMEO, 8000)
+            client.socket.setsockopt(zmq.LINGER, 0)
+        except Exception:
+            pass
+        try:
             sim = client.require("sim")
             break
         except Exception as exc:
@@ -94,6 +102,20 @@ def connect(cfg, launch: bool = False, headless: bool = True):
             proc.terminate()
         raise RuntimeError(f"CoppeliaSim ZMQ API was not ready: {last_error}")
     return CoppeliaSession(cfg, client, sim, proc)
+
+
+def _matrix12(pose: np.ndarray) -> list[float]:
+    """World transform as a 12-value list [row0 xyz t, row1..., row2...]."""
+    return np.column_stack((pose[:3, :3], pose[:3, 3])).ravel().tolist()
+
+
+def _sensor_matrix_to_pose(matrix12) -> np.ndarray:
+    """Inverse of _pose_to_sensor_matrix: CoppeliaSim sensor axes -> OpenCV pose."""
+    m = np.asarray(matrix12, dtype=float).reshape(3, 4)
+    pose = np.eye(4)
+    pose[:3, :3] = m[:3, :3] @ SENSOR_FLIP
+    pose[:3, 3] = m[:3, 3]
+    return pose
 
 
 def _pose_to_sensor_matrix(pose: np.ndarray) -> list[float]:
@@ -122,7 +144,7 @@ def _ray_sphere(origin: np.ndarray, direction: np.ndarray,
 
 
 class CoppeliaGimbal:
-    """Commands the two archived kinematic joints in radians."""
+    """Commands the two kinematic joints in radians."""
 
     def __init__(self, session: "CoppeliaSession"):
         self.session = session
@@ -162,7 +184,15 @@ class CoppeliaSession:
         self.original: dict[int, np.ndarray] = {}
         self.popped: set[int] = set()
         self.sensors: dict[str, int] = {}
-        self.drawing = None
+        self.view_sensors: dict[str, int] = {}
+        self._scene_poses: dict[str, np.ndarray] = {}
+        self._created_balloons: list[int] = []
+        self.laser_beam: int | None = None
+        self.laser_spot: int | None = None
+        self.laser_on = False
+        self.laser_origin: np.ndarray | None = None
+        self.laser_direction: np.ndarray | None = None
+        self.pristine: dict[int, np.ndarray] = {}
         self.shot = None
         self.t = 0.0
         self.scene_id = 0
@@ -170,9 +200,43 @@ class CoppeliaSession:
         self.started = False
         self.stepping = False
 
+    def _stop_if_running(self) -> None:
+        sim = self.sim
+        if sim.getSimulationState() != sim.simulation_stopped:
+            try:
+                sim.stopSimulation(True)
+            except Exception:
+                pass
+
+    def _cleanup_leaked_objects(self) -> None:
+        """Remove runtime objects left behind by a killed previous run.
+
+        Scene-owned sensors, bodies and laser shapes (``use_scene_sensors``)
+        are part of the .ttt file and must never be removed here.
+        """
+        sim = self.sim
+        if bool(getattr(self.cfg.coppelia, "use_scene_sensors", True)):
+            paths = tuple(f"/balloon{i}" for i in range(4, 11))
+        else:
+            paths = (
+                "/robolloon_sensor_external", "/robolloon_sensor_mast", "/robolloon_sensor_tcp",
+                "/robolloon_laser_beam", "/robolloon_laser_spot",
+                "/balloon4", "/balloon5", "/balloon6", "/balloon7", "/balloon8", "/balloon9", "/balloon10",
+            )
+        for path in paths:
+            try:
+                handle = sim.getObject(path)
+                sim.removeObjects([handle])
+            except Exception:
+                pass
+
     def prepare(self, views: Sequence[str], scene_id: int = 0) -> None:
         sim = self.sim
         self.scene_id = int(scene_id)
+        # Creating or moving objects while the sim runs can stall the ZMQ
+        # stepping handshake, so stop first and restart in stepping mode.
+        self._stop_if_running()
+        self._cleanup_leaked_objects()
         self.joints = {
             "pan": sim.getObject("/base/pan"),
             "tilt": sim.getObject("/base/pan/holder/tilt"),
@@ -185,20 +249,97 @@ class CoppeliaSession:
         for index in range(count):
             handle = sim.getObject(f"/balloon{index + 1}")
             self.balloons[index] = handle
-            base = np.asarray(sim.getObjectPosition(handle, sim.handle_world), dtype=float)
+            if index not in self.pristine:
+                current = np.asarray(sim.getObjectPosition(handle, sim.handle_world), dtype=float)
+                self.pristine[index] = current.copy()
+            base = self.pristine[index].copy()
+            sim.setObjectPosition(handle, base.tolist(), sim.handle_world)
             if int(scene_id):
                 base = base + rng.uniform(-0.10, 0.10, size=3) * np.array([0.25, 1.0, 1.0])
                 sim.setObjectPosition(handle, base.tolist(), sim.handle_world)
             self.original[index] = base.copy()
-        for name in views:
+
+        # Extra balloons beyond the 3 baked into the scene.
+        self._created_balloons = []
+        for index in range(count, int(self.cfg.sim.balloons)):
+            proto = self.balloons.get(0)
+            if proto is None:
+                break
+            try:
+                copies = sim.copyPasteObjects([proto])
+                handle = int(copies[0]) if isinstance(copies, (list, tuple)) else int(copies)
+            except Exception:
+                continue
+            self._created_balloons.append(handle)
+            try:
+                sim.setObjectAlias(handle, f"balloon{index + 1}")
+            except Exception:
+                pass
+            base = self._extra_balloon_position(index)
+            sim.setObjectPosition(handle, base.tolist(), sim.handle_world)
+            self.balloons[index] = handle
+            self.pristine[index] = base.copy()
+            self.original[index] = base.copy()
+        # Hide any baked-in balloons beyond the requested count.
+        for index in range(int(self.cfg.sim.balloons), 3):
+            try:
+                handle = sim.getObject(f"/balloon{index + 1}")
+                pos = np.asarray(sim.getObjectPosition(handle, sim.handle_world), dtype=float)
+                pos[2] = -10.0
+                sim.setObjectPosition(handle, pos.tolist(), sim.handle_world)
+            except Exception:
+                pass
+        for name in ("external", "mast", "tcp"):
             view = self.cfg.view(name)
-            sensor = sim.createVisionSensor(
-                2, [view.width, view.height, 0, 0],
-                [0.05, 5.0, math.radians(view.fov_deg), 0.02, 0, 0, 0, 0, 0, 0, 0],
-            )
-            self.sensors[name] = sensor
             pose = self.camera_pose(name, self.gimbal.q)
-            sim.setObjectMatrix(sensor, _pose_to_sensor_matrix(pose), sim.handle_world)
+            sensor = None
+            if self.cfg.coppelia.use_scene_sensors:
+                try:
+                    sensor = int(sim.getObject(f"/visionSensor_{name}"))
+                except Exception:
+                    sensor = None
+            if sensor is None:
+                sensor = sim.createVisionSensor(
+                    2 | 4, [view.width, view.height, 0, 0],
+                    [0.05, 5.0, math.radians(view.fov_deg), 0.02, 0, 0, 0, 0, 0, 0, 0],
+                )
+                try:
+                    sim.setObjectAlias(sensor, f"visionSensor_{name}")
+                except Exception:
+                    pass
+            self.sensors[name] = sensor
+            self.view_sensors[name] = sensor
+            if self.cfg.coppelia.use_scene_sensors and view.kind == "fixed":
+                # Manual pose edits in CoppeliaSim are the truth. Adopt the
+                # scene matrix instead of overwriting it from config.
+                try:
+                    scene_pose = _sensor_matrix_to_pose(sim.getObjectMatrix(sensor, sim.handle_world))
+                    self._scene_poses[name] = scene_pose
+                except Exception:
+                    sim.setObjectMatrix(sensor, _pose_to_sensor_matrix(pose), sim.handle_world)
+            else:
+                sim.setObjectMatrix(sensor, _pose_to_sensor_matrix(pose), sim.handle_world)
+        # Laser shapes are baked into the scene (beam parented to laserBody);
+        # reuse them when present so they always follow the TCP.
+        try:
+            self.laser_beam = int(sim.getObject("/robolloon_laser_beam"))
+            self._scene_owned_laser = True
+        except Exception:
+            self._scene_owned_laser = False
+        try:
+            self.laser_spot = int(sim.getObject("/robolloon_laser_spot"))
+        except Exception:
+            pass
+        if not self._scene_owned_laser:
+            self._make_laser_shapes()
+        else:
+            # Park the beam in its holder frame until armed. It is parented
+            # to laserBody, so world-position parking would break its offset.
+            try:
+                holder = sim.getObject("/base/pan/holder/tilt/laserBody")
+                sim.setObjectMatrix(self.laser_beam, [1, 0, 0, 0.9, 0, 1, 0, 0, 0, 0, 1, 0], holder)
+            except Exception:
+                pass
         if sim.getSimulationState() == sim.simulation_stopped:
             sim.setStepping(True)
             self.stepping = True
@@ -207,12 +348,25 @@ class CoppeliaSession:
             sim.step()
         else:
             # The user's simulator is already running. Take control of its
-            # clock so our frames and its frames do not race.
+            # clock so our frames and its frames do not race. Sensors created
+            # after the sim started need one explicit handle + step before
+            # their first image is valid.
             sim.setStepping(True)
             self.stepping = True
             self.started = False
+            for sensor in self.sensors.values():
+                try:
+                    sim.handleVisionSensor(sensor)
+                except Exception:
+                    pass
+            try:
+                sim.step()
+            except Exception:
+                pass
 
     def camera_pose(self, view: str, q: Sequence[float]) -> np.ndarray:
+        if view in self._scene_poses:
+            return self._scene_poses[view].copy()
         rig_view = self.cfg.view(view)
         if rig_view.kind == "fixed":
             return kin.look_at_pose(rig_view.position, rig_view.look_at)
@@ -242,6 +396,8 @@ class CoppeliaSession:
                 0.4 * amplitude * math.sin(0.5 * speed * self.t + phase),
             ])
             self.sim.setObjectPosition(handle, (base + offset).tolist(), self.sim.handle_world)
+        if getattr(self, "laser_on", False):
+            self._update_laser_visual()
         self.sim.step()
 
     def read(self, view: str = "external") -> np.ndarray:
@@ -249,6 +405,8 @@ class CoppeliaSession:
         if self.cfg.view(view).kind == "tcp":
             pose = self.camera_pose(view, self.gimbal.q)
             self.sim.setObjectMatrix(sensor, _pose_to_sensor_matrix(pose), self.sim.handle_world)
+        if getattr(self, "laser_on", False):
+            self._update_laser_visual()
         config_view = self.cfg.view(view)
         data, resolution = self.sim.getVisionSensorImg(sensor)
         width, height = int(resolution[0]), int(resolution[1])
@@ -310,6 +468,8 @@ class CoppeliaSession:
     def set_shot(self, origin, direction) -> None:
         origin = np.asarray(origin, dtype=float)
         direction = np.asarray(direction, dtype=float)
+        self.laser_origin = origin.copy()
+        self.laser_direction = direction.copy()
         hit = self.shot_hit(origin, direction)
         if hit is not None:
             distance = _ray_sphere(origin, direction, self.balloon_centre(hit),
@@ -323,6 +483,13 @@ class CoppeliaSession:
 
     def clear_shot(self) -> None:
         self.shot = None
+        self.laser_origin = None
+        self.laser_direction = None
+        if getattr(self, "laser_spot", None) is not None:
+            try:
+                self.sim.setObjectPosition(self.laser_spot, [0.0, 0.0, -10.0], self.sim.handle_world)
+            except Exception:
+                pass
 
     def pop(self, index: int) -> None:
         index = int(index)
@@ -331,9 +498,63 @@ class CoppeliaSession:
         hidden[2] = -10.0
         self.sim.setObjectPosition(self.balloons[index], hidden.tolist(), self.sim.handle_world)
 
+    def _extra_balloon_position(self, index: int) -> np.ndarray:
+        seed = int(self.cfg.sim.seed) + int(index) * 17 + int(self.scene_id) * 101
+        rng = np.random.default_rng(seed)
+        return np.array([
+            float(rng.uniform(0.85, 1.25)),
+            float(rng.uniform(-0.45, 0.45)),
+            float(rng.uniform(0.25, 0.75)),
+        ], dtype=float)
+
+    def _make_laser_shapes(self) -> None:
+        if not self.cfg.coppelia.show_laser or self.laser_beam is not None:
+            return
+        sim = self.sim
+        try:
+            beam = sim.createPrimitiveShape(sim.primitiveshape_cuboid, [1.6, 0.003, 0.003])
+            sim.setObjectAlias(beam, "robolloon_laser_beam")
+            sim.setObjectColor(beam, 0, 0, [1.0, 0.02, 0.02])
+            try:
+                holder = sim.getObject("/base/pan/holder/tilt/laserBody")
+                sim.setObjectParent(beam, holder, False)
+                sim.setObjectMatrix(beam, [1, 0, 0, 0.9, 0, 1, 0, 0, 0, 0, 1, 0], holder)
+            except Exception:
+                pass
+            self.laser_beam = beam
+        except Exception:
+            self.laser_beam = None
+        try:
+            spot = sim.createPrimitiveShape(sim.primitiveshape_spheroid, [0.025, 0.025, 0.025])
+            sim.setObjectAlias(spot, "robolloon_laser_spot")
+            sim.setObjectColor(spot, 0, 0, [1.0, 1.0, 1.0])
+            sim.setObjectPosition(spot, [0.0, 0.0, -10.0], sim.handle_world)
+            self.laser_spot = spot
+        except Exception:
+            self.laser_spot = None
+
+    def set_laser(self, on: bool) -> None:
+        self.laser_on = bool(on)
+        if not bool(on):
+            self.clear_shot()
+
+    def _update_laser_visual(self) -> None:
+        if not self.cfg.coppelia.show_laser or not self.laser_on:
+            return
+        sim = self.sim
+        # Beam is parented to laserBody in the scene, so it follows the TCP
+        # automatically. Only the spot (world object) needs moving to the hit.
+        if self.laser_spot is not None and self.shot is not None:
+            try:
+                sim.setObjectPosition(self.laser_spot, np.asarray(self.shot, dtype=float).tolist(), sim.handle_world)
+            except Exception:
+                pass
+
     def close(self) -> None:
-        # Restore and remove scene objects first, while the API is still live.
-        for index, handle in self.balloons.items():
+        # Restore balloons first, while the API is still live.
+        for index, handle in list(self.balloons.items()):
+            if index >= 3 and hasattr(self, "_created_balloons") and handle in self._created_balloons:
+                continue
             try:
                 self.sim.setObjectPosition(handle, self.original[index].tolist(),
                                            self.sim.handle_world)
@@ -345,12 +566,43 @@ class CoppeliaSession:
                 self.sim.setJointPosition(handle, 0.0)
             except Exception:
                 pass
-        for sensor in list(self.sensors.values()):
+        scene_owned = bool(getattr(self.cfg.coppelia, "use_scene_sensors", True))
+        if not scene_owned:
+            for sensor in list(self.sensors.values()):
+                try:
+                    self.sim.removeObjects([sensor])
+                except Exception:
+                    pass
+            for extra in [getattr(self, "laser_beam", None), getattr(self, "laser_spot", None)]:
+                if extra is not None:
+                    try:
+                        self.sim.removeObjects([extra])
+                    except Exception:
+                        pass
+        else:
+            # Scene-owned sensors/laser stay in the .ttt file. Park the spot
+            # below the floor. The beam stays parented to laserBody at its
+            # holder-relative pose so it always follows the TCP.
             try:
-                self.sim.removeObjects([sensor])
+                if getattr(self, "laser_spot", None) is not None:
+                    self.sim.setObjectPosition(self.laser_spot, [0.0, 0.0, -10.0], self.sim.handle_world)
+            except Exception:
+                pass
+            try:
+                if getattr(self, "laser_beam", None) is not None:
+                    holder = self.sim.getObject("/base/pan/holder/tilt/laserBody")
+                    self.sim.setObjectMatrix(self.laser_beam, [1, 0, 0, 0.9, 0, 1, 0, 0, 0, 0, 1, 0], holder)
             except Exception:
                 pass
         self.sensors.clear()
+        self.view_sensors.clear()
+        self.laser_beam = None
+        self.laser_spot = None
+        for handle in list(getattr(self, "_created_balloons", [])):
+            try:
+                self.sim.removeObjects([handle])
+            except Exception:
+                pass
         if self.started and self.sim.getSimulationState() != self.sim.simulation_stopped:
             try:
                 self.sim.stopSimulation(False)

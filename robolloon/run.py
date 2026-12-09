@@ -2,8 +2,8 @@
 
 One synchronous loop: read the enabled views, detect, fuse, track, aim, gate the
 laser, confirm the spot, pop the balloon, log one row. The same function runs on
-the synthetic scene, CoppeliaSim and MuJoCo because it only sees the four device
-interfaces.
+the synthetic scene and CoppeliaSim because it only sees the four device
+interfaces. Ground truth is used only for scoring; control uses detections.
 
 Run the synthetic backend:
 
@@ -77,9 +77,12 @@ def _match_box(boxes: list[dict], detection) -> dict | None:
 def run_loop(source, gimbal_device, alert, rig: cameras.CameraRig,
              geo: kin.Geometry, cfg, frames: int, dt: float, views: list[str],
              primary: str, detector, logger=None, scene_id: int = 0,
-             switch_on: bool = True, link_alive: bool = True,
+             ground_truth=None, effects=None,
+             switch_on: bool | None = None, link_alive: bool | None = None,
              show: bool = False, frame_filter=None,
              drop_schedule: set[int] | None = None) -> tuple[list[dict], dict]:
+    """Main control loop. ``show`` is accepted for compatibility and ignored:
+    camera windows are set up inside CoppeliaSim by the user."""
     stats = {"frames": 0, "pops": 0, "hits": 0, "arm_frames": 0,
              "lock_frames": 0, "lock_events": 0, "wall_s": 0.0, "dropped": 0}
     rows: list[dict] = []
@@ -89,6 +92,7 @@ def run_loop(source, gimbal_device, alert, rig: cameras.CameraRig,
     from robolloon import safety as safety_module
 
     gate = safety_module.SafetyGate(cfg)
+    watchdog = safety_module.Watchdog(cfg.safety.watchdog_ms)
     pop_tracker = laser.PopTracker(cfg.safety.pop_dwell_s)
     corrector = laser.SpotCorrector()
     scanner = track.ScanPolicy(geo.pan_limit, geo.pitch_limit)
@@ -102,10 +106,10 @@ def run_loop(source, gimbal_device, alert, rig: cameras.CameraRig,
 
     for frame_idx in range(int(frames)):
         t0 = time.perf_counter()
-        if last_beam is not None and armed_previous and hasattr(source, "set_shot"):
-            source.set_shot(*last_beam)
-        elif hasattr(source, "clear_shot"):
-            source.clear_shot()
+        if last_beam is not None and armed_previous and effects is not None and hasattr(effects, "set_shot"):
+            effects.set_shot(*last_beam)
+        elif effects is not None and hasattr(effects, "clear_shot"):
+            effects.clear_shot()
 
         frames_by_view = {}
         for name in views:
@@ -121,7 +125,8 @@ def run_loop(source, gimbal_device, alert, rig: cameras.CameraRig,
         else:
             detections = {name: detector(frames_by_view[name]) for name in views}
         primary_detections = detections[primary]
-        boxes = source.boxes(primary) if hasattr(source, "boxes") else []
+        truth_source = ground_truth if ground_truth is not None else source
+        boxes = truth_source.boxes(primary) if hasattr(truth_source, "boxes") else []
         detection_matched = any(
             abs(detection.u - box["u"]) <= box["w"] / 2.0
             and abs(detection.v - box["v"]) <= box["h"] / 2.0
@@ -132,7 +137,11 @@ def run_loop(source, gimbal_device, alert, rig: cameras.CameraRig,
 
         controller.q = np.array(gimbal_device.state(), dtype=float)
         prediction = tracker.predict(dt)
-        chosen = track.select_target(primary_detections, prediction)
+        # Identity anchor: once the tracker holds a position, feed it the
+        # nearest detection to that position every frame, even while the
+        # stabiliser is still confirming. This stops balloon hopping.
+        locked_anchor = tracker.position if tracker.alive else None
+        chosen = track.select_target(primary_detections, prediction, locked_target=locked_anchor)
         state = stabiliser.update(primary_detections, dt)
 
         depth_maps = {
@@ -157,45 +166,69 @@ def run_loop(source, gimbal_device, alert, rig: cameras.CameraRig,
             observations[name] = items
         fused = None
         if chosen is not None:
+            primary_obs = next(
+                (item for item in observations[primary]
+                 if abs(item.u - chosen.u) < 1e-9 and abs(item.v - chosen.v) < 1e-9),
+                cameras.Observation.from_detection(primary, chosen),
+            )
             fused = cameras.estimate_target(
-                cameras.Observation.from_detection(primary, chosen), observations,
+                primary_obs, observations,
                 rig, geo, controller.q, cfg, cfg.sim.balloon_radius,
             )
 
         if fused is not None:
             tracker.update(chosen.u, chosen.v, dt)
             target_point = fused.point
+        elif tracker.alive:
+            # Coast on the prediction while the tracker is alive (any state).
+            # A far nearest detection was rejected above as a different
+            # balloon; aiming at the prediction keeps error finite and the
+            # arming timer alive until the balloon reappears or coast ends.
+            tracker.miss(dt)
+            target_point = None
+            if tracker.position is not None:
+                pred_ray = rig.ray(primary, float(tracker.position[0]), float(tracker.position[1]),
+                                   controller.q, geo)
+                hit_plane = kin.intersect_plane(pred_ray[0], pred_ray[1], cfg.fusion.plane_x)
+                if hit_plane is not None:
+                    target_point = hit_plane[1]
         else:
-            if tracker.alive:
-                tracker.miss(dt)
             target_point = None
 
-        boxes = source.boxes(primary) if hasattr(source, "boxes") else []
+        chosen_box = {
+            "id": 0,
+            "u": float(chosen.u), "v": float(chosen.v),
+            "w": 2.0 * float(chosen.radius), "h": 2.0 * float(chosen.radius),
+            "radius_px": float(chosen.radius),
+        } if chosen is not None else None
         target_box = _match_box(boxes, chosen)
 
         pixel_rate = None
         spot = None
         spot_error = (float("nan"), float("nan"))
-        if state == track.LOCKED and target_box is not None:
+        if state == track.LOCKED and chosen_box is not None:
             spot = laser.detect_spot(
                 frames_by_view[primary],
                 roi=(
-                    int(target_box["u"] - 3.0 * target_box["radius_px"]),
-                    int(target_box["v"] - 3.0 * target_box["radius_px"]),
-                    int(target_box["u"] + 3.0 * target_box["radius_px"]),
-                    int(target_box["v"] + 3.0 * target_box["radius_px"]),
+                    int(chosen_box["u"] - 3.0 * chosen_box["radius_px"]),
+                    int(chosen_box["v"] - 3.0 * chosen_box["radius_px"]),
+                    int(chosen_box["u"] + 3.0 * chosen_box["radius_px"]),
+                    int(chosen_box["v"] + 3.0 * chosen_box["radius_px"]),
                 ),
             )
             if spot is not None:
-                spot_error = laser.spot_offset(spot, target_box)
+                spot_error = laser.spot_offset(spot, chosen_box)
                 if armed_previous:
                     pixel_rate = -corrector.update(spot_error, dt)
 
         if target_point is not None:
-            controller.aim(target_point, dt, pixel_rate=pixel_rate, distance=2.0)
+            aim_distance = float(np.linalg.norm(
+                fused.point - rig.pose(primary, np.asarray(gimbal_device.state()), geo)[:3, 3]
+            )) if fused is not None else 2.0
+            controller.aim(target_point, dt, pixel_rate=pixel_rate, distance=aim_distance)
             scan_timer = 0.0
         elif camera_kind == "tcp":
-            if scan_timer <= 0.0 or scan_timer >= 0.6:
+            if scan_timer <= 0.0 or scan_timer >= 1.2:
                 controller.move_to(*scanner.next(), dt=dt)
                 scan_timer = 0.0
             else:
@@ -212,32 +245,53 @@ def run_loop(source, gimbal_device, alert, rig: cameras.CameraRig,
         t4 = time.perf_counter()
 
         origin, direction = kin.forward(q_achieved, geo)
-        hit_id = source.shot_hit(origin, direction) if hasattr(source, "shot_hit") else None
+        hit_source = ground_truth if ground_truth is not None else effects
+        hit_id = hit_source.shot_hit(origin, direction) if hit_source is not None and hasattr(hit_source, "shot_hit") else None
         if isinstance(hit_id, str):
             hit_id = None
         pointing_deg = (
-            laser.pointing_error_deg(target_box["center"], q_achieved, geo)
-            if target_box is not None else float("nan")
+            laser.pointing_error_deg(target_point, q_achieved, geo)
+            if target_point is not None else float("nan")
         )
+        live_switch = switch_on
+        live_link = link_alive
+        if live_switch is None:
+            live_switch = bool(gimbal_device.switch_on()) if hasattr(gimbal_device, "switch_on") else True
+        if live_link is None:
+            if hasattr(gimbal_device, "link_alive"):
+                try:
+                    live_link = bool(gimbal_device.link_alive())
+                except TypeError:
+                    watchdog.tick(t0)
+                    live_link = bool(gimbal_device.link_alive(watchdog))
+            else:
+                watchdog.tick(t0)
+                live_link = watchdog.alive(t0)
         armed, reason = gate.update(
             stable=(state == track.LOCKED),
             direction=direction,
             error_deg=pointing_deg,
-            switch_on=switch_on,
-            link_alive=link_alive,
+            switch_on=bool(live_switch),
+            link_alive=bool(live_link),
             dt=dt,
         )
+        if hasattr(gimbal_device, "set_laser"):
+            gimbal_device.set_laser(bool(armed))
         confirmed = bool(
-            armed and spot is not None and target_box is not None and hit_id is not None
-            and int(hit_id) == int(target_box["id"])
-            and abs(spot_error[0]) <= 0.75 * target_box["radius_px"]
-            and abs(spot_error[1]) <= 0.75 * target_box["radius_px"]
+            armed and spot is not None and fused is not None
+            and abs(spot_error[0]) <= 0.75 * chosen_box["radius_px"]
+            and abs(spot_error[1]) <= 0.75 * chosen_box["radius_px"]
+            and (hit_id is None or target_box is None or int(hit_id) == int(target_box["id"]))
         )
         popped = False
         if confirmed:
-            popped = pop_tracker.update(int(target_box["id"]), True, dt)
-            if popped and hasattr(source, "pop"):
-                source.pop(int(target_box["id"]))
+            pop_id = int(target_box["id"]) if target_box is not None else int(hit_id) if hit_id is not None else 0
+            popped = pop_tracker.update(pop_id, True, dt)
+            if popped:
+                if effects is not None and hasattr(effects, "pop"):
+                    effects.pop(pop_id)
+                elif hit_source is not None and hasattr(hit_source, "pop"):
+                    hit_source.pop(pop_id)
         else:
             pop_tracker.reset()
         t5 = time.perf_counter()
@@ -308,25 +362,13 @@ def run_loop(source, gimbal_device, alert, rig: cameras.CameraRig,
 
         if hasattr(source, "advance"):
             source.advance(dt)
-        alert.set(state == track.LOCKED, armed)
-        if show:
-            _show(frames_by_view[primary], state, armed)
+        if hasattr(gimbal_device, "set_alerts"):
+            gimbal_device.set_alerts(bool(state == track.LOCKED), bool(armed))
+        else:
+            alert.set(state == track.LOCKED, armed)
 
     stats["wall_s"] = time.perf_counter() - start
     return rows, stats
-
-
-def _show(frame: np.ndarray, state: str, armed: bool) -> None:
-    try:
-        import cv2
-
-        canvas = frame.copy()
-        cv2.putText(canvas, f"{state} {'ARMED' if armed else 'safe'}", (12, 26),
-                    cv2.FONT_HERSHEY_SIMPLEX, 0.7, (255, 255, 255), 2, cv2.LINE_AA)
-        cv2.imshow("Robolloon", canvas)
-        cv2.waitKey(1)
-    except Exception:
-        return None
 
 
 def run_synthetic(cfg, views: list[str], fusion_mode: str, primary: str,
@@ -364,7 +406,8 @@ def run_synthetic(cfg, views: list[str], fusion_mode: str, primary: str,
         rows, stats = run_loop(
             source, gimbal_device, devices_module.FakeAlertSink(), rig, geo, cfg,
             int(round(seconds * 30)), 1.0 / 30.0, views, primary, detector,
-            logger=logger, scene_id=scene_id, show=show,
+            logger=logger, scene_id=scene_id, ground_truth=source, effects=source,
+            show=show,
             frame_filter=frame_filter, drop_schedule=drop_schedule,
         )
     finally:
@@ -389,6 +432,8 @@ def run_coppelia(cfg, views: list[str], fusion_mode: str, primary: str,
             cfg,
             coppelia=dataclasses.replace(cfg.coppelia, motion_m=float(motion)),
         )
+    fusion_cfg = dataclasses.replace(cfg.fusion, mode=fusion_mode, primary_view=primary)
+    cfg = dataclasses.replace(cfg, fusion=fusion_cfg)
     session = coppelia.connect(cfg, launch=launch, headless=headless)
     rig = cameras.CameraRig.from_config(cfg).subset(views)
     rig.primary = primary
@@ -407,8 +452,13 @@ def run_coppelia(cfg, views: list[str], fusion_mode: str, primary: str,
         rows, stats = run_loop(
             session, session.gimbal, devices.FakeAlertSink(), rig,
             session.geo, cfg, frames, 1.0 / 30.0, views, primary,
-            build_detector(cfg, detector_mode), logger=logger, scene_id=scene_id, show=show,
+            build_detector(cfg, detector_mode), logger=logger, scene_id=scene_id,
+            ground_truth=session, effects=session, show=show,
         )
+        metrics = evaluate.metrics_from_rows(rows)
+        metrics["pop_rate"] = stats["pops"] / max(len(session.balloons), 1)
+        stats["metrics"] = metrics
+        stats["presented"] = len(session.balloons)
         return rows, stats
     finally:
         if logger is not None:
@@ -416,9 +466,48 @@ def run_coppelia(cfg, views: list[str], fusion_mode: str, primary: str,
         session.close()
 
 
+def run_hardware(cfg, views: list[str], fusion_mode: str, primary: str,
+                 seconds: float, scene_id: int, seed: int, detector_mode: str = "hsv",
+                 log_path: str | None = None, show: bool = False,
+                 port: str | None = None, camera_index: int = 0) -> tuple[list[dict], dict]:
+    """Same control loop on a webcam and a serial gimbal. No ground truth."""
+    from robolloon import capture as capture_module
+    from robolloon import devices, serial_gimbal
+
+    fusion_cfg = dataclasses.replace(cfg.fusion, mode=fusion_mode, primary_view=primary)
+    cfg = dataclasses.replace(cfg, fusion=fusion_cfg)
+    geo = kin.Geometry.from_config(cfg.gimbal)
+    rig = cameras.CameraRig.from_config(cfg).subset(views)
+    rig.primary = primary
+    source = capture_module.WebcamSource(camera_index)
+    device = serial_gimbal.SerialGimbal(port=port, cfg=cfg)
+    logger = None
+    if log_path:
+        logger = logging_csv.FrameLogger(log_path)
+        logging_csv.write_run_meta(
+            pathlib.Path(log_path).with_suffix(".json"),
+            {"backend": "hardware", "views": views, "primary": primary,
+             "fusion": fusion_mode, "detector": detector_mode, "scene_id": scene_id,
+             "seed": seed, "config": cfg.to_dict()},
+        )
+    try:
+        dt = 1.0 / max(float(cfg.frame.fps_target), 1.0)
+        frames = int(round(seconds * 30.0)) if seconds else 0
+        return run_loop(
+            source, device, devices.FakeAlertSink(), rig, geo, cfg,
+            frames, dt, views, primary, build_detector(cfg, detector_mode),
+            logger=logger, scene_id=scene_id, show=show,
+        )
+    finally:
+        if logger is not None:
+            logger.close()
+        device.close()
+        source.close()
+
+
 def parse_args(argv=None):
     parser = argparse.ArgumentParser(description="Robolloon end-to-end simulation")
-    parser.add_argument("--backend", default="coppelia", choices=("synthetic", "coppelia"))
+    parser.add_argument("--backend", default="coppelia", choices=("synthetic", "coppelia", "hardware"))
     parser.add_argument("--config", default=str(config.DEFAULT_PATH))
     parser.add_argument("--view", default="external")
     parser.add_argument("--views", default=None, help="comma separated view list")
@@ -430,9 +519,11 @@ def parse_args(argv=None):
     parser.add_argument("--detector", default="hsv", choices=("hsv", "yolo"))
     parser.add_argument("--log", default=None)
     parser.add_argument("--show", action="store_true")
-    parser.add_argument("--motion", type=float, default=0.03)
+    parser.add_argument("--motion", type=float, default=None)
     parser.add_argument("--launch", action="store_true",
                         help="start CoppeliaSim automatically; default expects it already open")
+    parser.add_argument("--port", default=None, help="hardware serial port, for example COM5")
+    parser.add_argument("--camera", type=int, default=0, help="hardware webcam index")
     return parser.parse_args(argv)
 
 
@@ -443,6 +534,13 @@ def main(argv=None) -> int:
     primary = args.primary or views[0]
     fusion_mode = args.fusion or cfg.fusion.mode
     seed = cfg.sim.seed if args.seed is None else args.seed
+    if args.backend == "hardware":
+        rows, stats = run_hardware(
+            cfg, views, fusion_mode, primary, args.seconds, args.scene, seed,
+            args.detector, args.log, args.show, port=args.port, camera_index=args.camera,
+        )
+        print(json.dumps(evaluate.metrics_from_rows(rows), indent=2, default=float))
+        return 0
     if args.backend == "coppelia":
         rows, stats = run_coppelia(
             cfg, views, fusion_mode, primary, args.seconds, args.scene, seed,
@@ -453,7 +551,7 @@ def main(argv=None) -> int:
         return 0
     rows, stats = run_synthetic(
         cfg, views, fusion_mode, primary, args.seconds, args.scene, seed,
-        args.detector, args.log, args.show, args.motion,
+        args.detector, args.log, args.show, 0.03 if args.motion is None else args.motion,
         log_meta={"backend": "synthetic"},
     )
     print(json.dumps(stats["metrics"], indent=2, default=float))

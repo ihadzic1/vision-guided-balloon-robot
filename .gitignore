@@ -83,9 +83,6 @@ data/**/*.mp4
 data/**/*.avi
 data/**/*.mkv
 
-# Archived CoppeliaSim leftovers, the .ttt scenes are kept
-archive/coppelia-sim/**/*.ttt.bak
-archive/coppelia-sim/**/*.ttt~
 
 # Editors and operating system files
 .DS_Store

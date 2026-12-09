@@ -118,15 +118,22 @@ class Tracker:
         return self.position is not None
 
 
-def select_target(detections, prediction: np.ndarray | None, max_jump: float = 150.0):
-    """Keeps the current balloon while it remains the nearest one."""
+def select_target(detections, prediction: np.ndarray | None, locked_target=None, max_jump: float = 150.0):
+    """Keeps the current balloon while it remains the nearest one.
+
+    When a locked pixel target is given, return the nearest detection to it
+    only if it is within ``max_jump`` pixels; otherwise return None so the
+    caller coasts on the prediction instead of hopping to another balloon.
+    """
     if not detections:
         return None
-    if prediction is not None:
-        distances = [np.hypot(d.u - prediction[0], d.v - prediction[1]) for d in detections]
+    anchor = locked_target if locked_target is not None else prediction
+    if anchor is not None:
+        distances = [np.hypot(d.u - anchor[0], d.v - anchor[1]) for d in detections]
         index = int(np.argmin(distances))
         if distances[index] <= max_jump:
             return detections[index]
+        return None
     return max(detections, key=lambda d: d.area)
 
 
@@ -134,18 +141,21 @@ class ScanPolicy:
     """Raster search used only by a tool-mounted camera.
 
     Fixed views see the whole workspace and never scan, which is exactly one of
-    the costs the camera study measures.
+    the costs the camera study measures. The order starts at centre and moves
+    outward, and each waypoint is held briefly so detection can lock.
     """
 
-    def __init__(self, pan_limit: float, pitch_limit: float, step_deg: float = 25.0):
+    def __init__(self, pan_limit: float, pitch_limit: float, step_deg: float = 20.0):
         step = np.deg2rad(step_deg)
         yaw_values = np.arange(-pan_limit, pan_limit + 1e-9, step)
-        pitch_values = [0.0, np.deg2rad(10.0), np.deg2rad(-10.0)]
-        self.waypoints = [
+        pitch_values = [0.0, np.deg2rad(10.0), np.deg2rad(-10.0), np.deg2rad(20.0), np.deg2rad(-20.0)]
+        pts = [
             (float(yaw), float(np.clip(pitch, -pitch_limit, pitch_limit)))
             for pitch in pitch_values
             for yaw in yaw_values
         ]
+        pts.sort(key=lambda p: (abs(p[1]), abs(p[0])))
+        self.waypoints = pts
         self.index = 0
         self.settle = 0.0
 
