@@ -109,13 +109,15 @@ class Observation:
     conf: float = 1.0
     radius_px: float = 0.0
     area: float = 0.0
+    depth_m: float | None = None
 
     @classmethod
-    def from_detection(cls, view: str, detection) -> "Observation":
+    def from_detection(cls, view: str, detection, depth_m: float | None = None) -> "Observation":
         return cls(view=view, u=float(detection.u), v=float(detection.v),
                    conf=float(getattr(detection, "conf", 1.0)),
                    radius_px=float(getattr(detection, "radius", 0.0)),
-                   area=float(getattr(detection, "area", 0.0)))
+                   area=float(getattr(detection, "area", 0.0)),
+                   depth_m=depth_m)
 
 
 @dataclass(frozen=True)
@@ -179,8 +181,15 @@ def estimate_target(primary: Observation, observations: dict[str, list[Observati
                            baseline_deg=float(merged.max_angle_deg),
                            range_source="stereo")
 
-    # Single view: range from apparent radius, then the known plane.
+    # Single view: depth camera first, then apparent radius, then the plane.
     origin, direction = primary_ray
+    if cfg.fusion.range_mode in ("auto", "depth") and primary.depth_m is not None:
+        depth = float(primary.depth_m)
+        if cfg.fusion.depth_min_m <= depth <= cfg.fusion.depth_max_m:
+            return FusedTarget(point=origin + depth * direction, views=(primary.view,),
+                               residual=0.0, baseline_deg=0.0, range_source="depth")
+    if cfg.fusion.range_mode == "depth":
+        return None
     radius = None
     if cfg.fusion.range_mode in ("auto", "radius"):
         radius = kin.range_from_radius(rig.intrinsics(primary.view)[0, 0], true_radius, primary.radius_px)

@@ -10,7 +10,7 @@ frame:
   fps_target: 30
 
 # Three views are modelled. One, two or three may be enabled at once.
-# external is the default until the camera study in docs/07 decides otherwise.
+# They are created as vision sensors inside the CoppeliaSim scene.
 views:
   external:
     enabled: true
@@ -20,6 +20,7 @@ views:
     fov_deg: 55
     position: [-1.40, -0.10, 0.55]
     look_at: [1.00, 0.00, 0.45]
+    depth_enabled: true
   mast:
     enabled: true
     kind: fixed
@@ -28,6 +29,7 @@ views:
     fov_deg: 75
     position: [-0.35, 0.00, 0.90]
     look_at: [1.00, 0.00, 0.45]
+    depth_enabled: false
   tcp:
     enabled: true
     kind: tcp
@@ -35,18 +37,21 @@ views:
     height: 480
     fov_deg: 70
     offset: [0.03, 0.02, 0.00]
+    depth_enabled: false
 
 fusion:
   mode: auto            # single | stereo | auto
   primary_view: external
   min_baseline_deg: 2.0
   plane_x: 1.0
-  range_mode: auto      # auto | radius | plane
+  range_mode: auto      # auto | depth | radius | plane
+  depth_min_m: 0.3
+  depth_max_m: 4.0
 
 gimbal:
-  base: [0.0, 0.0, 0.25]
-  L1: 0.20
-  L2: 0.12
+  base: [0.0, 0.0, 0.05]
+  L1: 0.15
+  L2: 0.20
   pan_limit_deg: 90
   pitch_limit_deg: 45
   max_rate_deg_s: 60
@@ -83,3 +88,11 @@ sim:
   balloons: 3
   seconds: 20
   balloon_radius: 0.06
+
+coppelia:
+  host: localhost
+  port: 23000
+  scene: archive/coppelia-sim/scenes/balloon_robot.ttt
+  executable: "C:\\Program Files\\CoppeliaRobotics\\CoppeliaSimEdu\\coppeliaSim.exe"
+  motion_m: 0.08
+  motion_speed: 30.0

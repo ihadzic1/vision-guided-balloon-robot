@@ -69,6 +69,7 @@ class ViewCfg:
     position: tuple[float, float, float] | None = None
     look_at: tuple[float, float, float] | None = None
     offset: tuple[float, float, float] = (0.0, 0.0, 0.0)
+    depth_enabled: bool = False
 
 
 @dataclass(frozen=True)
@@ -78,6 +79,18 @@ class FusionCfg:
     min_baseline_deg: float
     plane_x: float
     range_mode: str
+    depth_min_m: float
+    depth_max_m: float
+
+
+@dataclass(frozen=True)
+class CoppeliaCfg:
+    host: str
+    port: int
+    scene: str
+    executable: str
+    motion_m: float
+    motion_speed: float
 
 
 @dataclass(frozen=True)
@@ -142,6 +155,7 @@ class Config:
     tracking: TrackingCfg
     safety: SafetyCfg
     sim: SimCfg
+    coppelia: CoppeliaCfg
     source: str = "<memory>"
 
     def view(self, name: str) -> ViewCfg:
@@ -165,6 +179,7 @@ class Config:
             "tracking": self.tracking,
             "safety": self.safety,
             "sim": self.sim,
+            "coppelia": self.coppelia,
         }.items()}
         out["project"] = dict(self.project)
         out["views"] = {name: asdict(view) for name, view in self.views.items()}
@@ -207,6 +222,7 @@ def _parse_views(raw: dict) -> dict[str, ViewCfg]:
             position=position,
             look_at=look_at,
             offset=_vec3(body.get("offset", [0.0, 0.0, 0.0]), f"{name}.offset"),
+            depth_enabled=bool(body.get("depth_enabled", False)),
         )
     if not views:
         raise ConfigError("at least one camera view is required")
@@ -272,8 +288,14 @@ def validate(raw: dict) -> dict:
     fusion = _section(raw, "fusion")
     if str(fusion.get("mode", "auto")) not in {"single", "stereo", "auto"}:
         raise ConfigError("fusion.mode must be single, stereo or auto")
-    if str(fusion.get("range_mode", "auto")) not in {"auto", "radius", "plane"}:
-        raise ConfigError("fusion.range_mode must be auto, radius or plane")
+    if str(fusion.get("range_mode", "auto")) not in {"auto", "depth", "radius", "plane"}:
+        raise ConfigError("fusion.range_mode must be auto, depth, radius or plane")
+    if _num(fusion.get("depth_min_m", 0.3), "fusion.depth_min_m") <= 0:
+        raise ConfigError("fusion.depth_min_m must be positive")
+    if _num(fusion.get("depth_max_m", 4.0), "fusion.depth_max_m") <= 0:
+        raise ConfigError("fusion.depth_max_m must be positive")
+    if _num(fusion.get("depth_max_m", 4.0), "fusion.depth_max_m") <= _num(fusion.get("depth_min_m", 0.3), "fusion.depth_min_m"):
+        raise ConfigError("fusion.depth_max_m must exceed depth_min_m")
     if _num(fusion.get("plane_x"), "fusion.plane_x") <= 0:
         raise ConfigError("fusion.plane_x must be positive")
     if _num(fusion.get("min_baseline_deg"), "fusion.min_baseline_deg") <= 0:
@@ -283,6 +305,14 @@ def validate(raw: dict) -> dict:
     primary = str(fusion.get("primary_view", "external"))
     if primary not in views:
         raise ConfigError(f"fusion.primary_view {primary!r} is not a configured view")
+
+    coppelia = raw.get("coppelia", {})
+    if not isinstance(coppelia, dict):
+        raise ConfigError("section 'coppelia' is missing or not a mapping")
+    if int(coppelia.get("port", 23000)) <= 0:
+        raise ConfigError("coppelia.port must be positive")
+    if _num(coppelia.get("motion_m", 0.08), "coppelia.motion_m") < 0:
+        raise ConfigError("coppelia.motion_m must be non-negative")
 
     sim = _section(raw, "sim")
     if _int(sim.get("balloons"), "sim.balloons") < 1:
@@ -303,6 +333,8 @@ def from_dict(raw: dict, source: str = "<memory>") -> Config:
     safety = raw["safety"]
     sim = raw["sim"]
 
+    fusion_cfg = _section(raw, "fusion")
+    coppelia = raw.get("coppelia", {})
     return Config(
         project=dict(raw.get("project", {})),
         frame=FrameCfg(
@@ -319,6 +351,8 @@ def from_dict(raw: dict, source: str = "<memory>") -> Config:
             min_baseline_deg=_num(fusion["min_baseline_deg"], "fusion.min_baseline_deg"),
             plane_x=_num(fusion["plane_x"], "fusion.plane_x"),
             range_mode=str(fusion.get("range_mode", "auto")),
+            depth_min_m=_num(fusion.get("depth_min_m", 0.3), "fusion.depth_min_m"),
+            depth_max_m=_num(fusion.get("depth_max_m", 4.0), "fusion.depth_max_m"),
         ),
         gimbal=GimbalCfg(
             base=_vec3(gimbal.get("base", [0, 0, 0]), "gimbal.base"),
@@ -360,6 +394,14 @@ def from_dict(raw: dict, source: str = "<memory>") -> Config:
             balloons=_int(sim["balloons"], "sim.balloons"),
             seconds=_num(sim.get("seconds", 20), "sim.seconds"),
             balloon_radius=_num(sim["balloon_radius"], "sim.balloon_radius"),
+        ),
+        coppelia=CoppeliaCfg(
+            host=str(coppelia.get("host", "localhost")),
+            port=_int(coppelia.get("port", 23000), "coppelia.port"),
+            scene=str(coppelia.get("scene", "archive/coppelia-sim/scenes/balloon_robot.ttt")),
+            executable=str(coppelia.get("executable", r"C:\Program Files\CoppeliaRobotics\CoppeliaSimEdu\coppeliaSim.exe")),
+            motion_m=_num(coppelia.get("motion_m", 0.08), "coppelia.motion_m"),
+            motion_speed=_num(coppelia.get("motion_speed", 30.0), "coppelia.motion_speed"),
         ),
         source=source,
     )

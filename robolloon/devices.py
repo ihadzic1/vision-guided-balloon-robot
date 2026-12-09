@@ -1,6 +1,6 @@
 """Device protocols and offline fakes.
 
-The pipeline talks to four interfaces only. Webots, MuJoCo, a video file and
+The pipeline talks to four interfaces only. CoppeliaSim, a video file and
 the synthetic scene all implement them, so the loop never learns which backend
 is running.
 """
@@ -81,7 +81,7 @@ class FakeGimbal:
 class SimulatedGimbal:
     """First-order servo with a rate limit and a deadband.
 
-    This is the actuator model used by the synthetic and Webots loops. Backlash
+    This is the actuator model used by the synthetic and CoppeliaSim loops. Backlash
     and transport delay live in ``04_impairments`` because they are easier to
     test there.
     """

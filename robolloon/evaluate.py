@@ -48,13 +48,15 @@ def detect_match(row: dict) -> bool:
 
 
 def _boxes(row: dict) -> list[dict]:
-    text = str(row.get("gt_boxes_json", "")).strip()
+    text = str(row.get("gt_box_json", "")).strip()
     if not text:
         return []
     try:
         value = json.loads(text)
     except (TypeError, ValueError):
         return []
+    if isinstance(value, dict):
+        return [value]
     return value if isinstance(value, list) else []
 
 
@@ -167,7 +169,7 @@ def metrics_from_rows(rows: list[dict]) -> dict:
     errors = [value for value in errors if np.isfinite(value)]
     ttl_med, ttl_p95 = time_to_lock(rows)
     cost = percentile([_f(row, "lat_total_ms") for row in rows], 50)
-    return {
+    result = {
         "frames": len(rows),
         "visible_frames": len(visible_rows),
         "detection_rate": len(detected) / len(visible_rows) if visible_rows else float("nan"),
@@ -183,6 +185,13 @@ def metrics_from_rows(rows: list[dict]) -> dict:
         "cost_ms": cost,
         "fps_capacity": 1000.0 / cost if np.isfinite(cost) and cost > 0 else float("nan"),
     }
+    ranges = [_f(row, "range_m") for row in armed]
+    gt_ranges = [_f(row, "gt_range_m") for row in armed]
+    errors = [abs(a - b) for a, b in zip(ranges, gt_ranges)
+              if np.isfinite(a) and np.isfinite(b)]
+    result["range_rms_m"] = float(np.sqrt(np.mean(np.square(errors)))) if errors else float("nan")
+    result["range_n"] = len(errors)
+    return result
 
 
 def summarise(rows: list[dict]) -> dict:

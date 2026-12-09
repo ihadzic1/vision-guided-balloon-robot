@@ -1,6 +1,8 @@
 numpy>=2.0
 opencv-python-headless>=4.10
 PyYAML>=6.0
+pyzmq>=25.0
+coppeliasim-zmqremoteapi-client>=2.0
 
 # Notebooks: the camera test runs from notebooks/camera_test.ipynb.
 ipykernel>=7.0

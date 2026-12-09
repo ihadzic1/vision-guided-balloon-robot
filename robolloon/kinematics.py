@@ -213,7 +213,7 @@ def angular_error(direction_a: Sequence[float], direction_b: Sequence[float]) ->
 
 
 def camera_intrinsics(width: int, height: int, fov_deg: float) -> np.ndarray:
-    """Intrinsics from a horizontal field of view, Webots convention."""
+    """Intrinsics from a horizontal field of view."""
     fov = np.deg2rad(float(fov_deg))
     vfov = 2.0 * np.arctan(np.tan(fov / 2.0) * float(height) / float(width))
     fx = (width - 1) / (2.0 * np.tan(fov / 2.0))

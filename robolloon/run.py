@@ -2,7 +2,7 @@
 
 One synchronous loop: read the enabled views, detect, fuse, track, aim, gate the
 laser, confirm the spot, pop the balloon, log one row. The same function runs on
-the synthetic scene, Webots and MuJoCo because it only sees the four device
+the synthetic scene, CoppeliaSim and MuJoCo because it only sees the four device
 interfaces.
 
 Run the synthetic backend:
@@ -26,7 +26,10 @@ if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
 from robolloon import cameras, config, detect, devices, evaluate, gimbal, kinematics as kin
-from robolloon import laser, logging, scene as scene_module, track
+from robolloon import laser, logging as logging_csv, scene as scene_module, track
+
+FrameLogger = logging_csv.FrameLogger
+write_run_meta = logging_csv.write_run_meta
 
 
 def build_detector(cfg, mode: str = "hsv"):
@@ -132,10 +135,26 @@ def run_loop(source, gimbal_device, alert, rig: cameras.CameraRig,
         chosen = track.select_target(primary_detections, prediction)
         state = stabiliser.update(primary_detections, dt)
 
-        observations = {
-            name: [cameras.Observation.from_detection(name, d) for d in detections[name]]
+        depth_maps = {
+            name: (source.depth(name) if hasattr(source, "depth") else None)
             for name in views
         }
+        observations = {}
+        for name in views:
+            items = []
+            for detection in detections[name]:
+                depth_m = None
+                depth_map = depth_maps[name]
+                if depth_map is not None and hasattr(detection, "radius"):
+                    patch = depth_map[
+                        max(0, int(detection.v - detection.radius)):int(detection.v + detection.radius + 1),
+                        max(0, int(detection.u - detection.radius)):int(detection.u + detection.radius + 1),
+                    ]
+                    values = patch[np.isfinite(patch) & (patch > 0.0)]
+                    if values.size:
+                        depth_m = float(np.median(values) + cfg.sim.balloon_radius)
+                items.append(cameras.Observation.from_detection(name, detection, depth_m))
+            observations[name] = items
         fused = None
         if chosen is not None:
             fused = cameras.estimate_target(
@@ -227,6 +246,12 @@ def run_loop(source, gimbal_device, alert, rig: cameras.CameraRig,
             gt_yaw, gt_pitch = np.rad2deg(kin.inverse(target_box["center"], geo))
         else:
             gt_yaw, gt_pitch = (float("nan"), float("nan"))
+        camera_origin = rig.pose(primary, np.asarray(gimbal_device.state()), geo)[:3, 3]
+        range_m = float(np.linalg.norm(fused.point - camera_origin)) if fused is not None else float("nan")
+        gt_range_m = (
+            float(np.linalg.norm(target_box["center"] - camera_origin))
+            if target_box is not None else float("nan")
+        )
 
         row = {
             "frame_idx": frame_idx,
@@ -250,6 +275,9 @@ def run_loop(source, gimbal_device, alert, rig: cameras.CameraRig,
             "gt_box_json": _box_json(target_box),
             "gt_count": len(boxes),
             "det_match": int(detection_matched),
+            "range_m": range_m,
+            "range_source": fused.range_source if fused is not None else "",
+            "gt_range_m": gt_range_m,
             "spot_u": float(spot.u) if spot is not None else float("nan"),
             "spot_v": float(spot.v) if spot is not None else float("nan"),
             "spot_err_px": float(np.hypot(*spot_error)) if spot is not None else float("nan"),
@@ -326,9 +354,9 @@ def run_synthetic(cfg, views: list[str], fusion_mode: str, primary: str,
     detector = build_detector(cfg, detector_mode)
     logger = None
     if log_path:
-        logger = logging.FrameLogger(log_path)
+        logger = logging_csv.FrameLogger(log_path)
         if log_meta:
-            logging.write_run_meta(pathlib.Path(log_path).with_suffix(".json"),
+            logging_csv.write_run_meta(pathlib.Path(log_path).with_suffix(".json"),
                                        {**log_meta, "config": cfg.to_dict(),
                                         "views": views, "fusion": fusion_mode,
                                         "scene_id": scene_id, "seed": seed})
@@ -348,9 +376,49 @@ def run_synthetic(cfg, views: list[str], fusion_mode: str, primary: str,
     return rows, stats
 
 
+def run_coppelia(cfg, views: list[str], fusion_mode: str, primary: str,
+                 seconds: float, scene_id: int, seed: int, detector_mode: str = "hsv",
+                 log_path: str | None = None, show: bool = False,
+                 launch: bool = False, headless: bool = True,
+                 motion: float | None = None) -> tuple[list[dict], dict]:
+    """Run the pipeline against a live CoppeliaSim scene over the ZMQ API."""
+    from robolloon import coppelia, devices
+
+    if motion is not None:
+        cfg = dataclasses.replace(
+            cfg,
+            coppelia=dataclasses.replace(cfg.coppelia, motion_m=float(motion)),
+        )
+    session = coppelia.connect(cfg, launch=launch, headless=headless)
+    rig = cameras.CameraRig.from_config(cfg).subset(views)
+    rig.primary = primary
+    logger = None
+    if log_path:
+        logger = logging_csv.FrameLogger(log_path)
+        logging_csv.write_run_meta(
+            str(log_path).replace(".csv", ".json"),
+            {"backend": "coppelia", "views": views, "primary": primary,
+             "fusion": fusion_mode, "detector": detector_mode, "scene_id": scene_id,
+             "seed": seed, "config": cfg.to_dict()},
+        )
+    try:
+        session.prepare(views, scene_id=scene_id)
+        frames = int(round(seconds * 30.0))
+        rows, stats = run_loop(
+            session, session.gimbal, devices.FakeAlertSink(), rig,
+            session.geo, cfg, frames, 1.0 / 30.0, views, primary,
+            build_detector(cfg, detector_mode), logger=logger, scene_id=scene_id, show=show,
+        )
+        return rows, stats
+    finally:
+        if logger is not None:
+            logger.close()
+        session.close()
+
+
 def parse_args(argv=None):
     parser = argparse.ArgumentParser(description="Robolloon end-to-end simulation")
-    parser.add_argument("--backend", default="synthetic", choices=("synthetic", "webots"))
+    parser.add_argument("--backend", default="coppelia", choices=("synthetic", "coppelia"))
     parser.add_argument("--config", default=str(config.DEFAULT_PATH))
     parser.add_argument("--view", default="external")
     parser.add_argument("--views", default=None, help="comma separated view list")
@@ -363,6 +431,8 @@ def parse_args(argv=None):
     parser.add_argument("--log", default=None)
     parser.add_argument("--show", action="store_true")
     parser.add_argument("--motion", type=float, default=0.03)
+    parser.add_argument("--launch", action="store_true",
+                        help="start CoppeliaSim automatically; default expects it already open")
     return parser.parse_args(argv)
 
 
@@ -373,11 +443,14 @@ def main(argv=None) -> int:
     primary = args.primary or views[0]
     fusion_mode = args.fusion or cfg.fusion.mode
     seed = cfg.sim.seed if args.seed is None else args.seed
-    if args.backend != "synthetic":
-        raise SystemExit(
-            f"backend {args.backend!r} must run inside the simulator controller; "
-            "see README.md and notebooks/camera_test.ipynb"
+    if args.backend == "coppelia":
+        rows, stats = run_coppelia(
+            cfg, views, fusion_mode, primary, args.seconds, args.scene, seed,
+            args.detector, args.log, args.show, launch=args.launch, headless=True,
+            motion=args.motion,
         )
+        print(json.dumps(evaluate.metrics_from_rows(rows), indent=2, default=float))
+        return 0
     rows, stats = run_synthetic(
         cfg, views, fusion_mode, primary, args.seconds, args.scene, seed,
         args.detector, args.log, args.show, args.motion,

@@ -11,7 +11,7 @@ FIELDS = [
     "frame_idx", "scene_id", "view", "fusion", "t_monotonic_s", "t_sim_s",
     "det_count", "det_json", "filt_u", "filt_v", "lock_state", "laser_armed",
     "hit", "popped", "cmd_yaw", "cmd_pitch", "gt_yaw", "gt_pitch", "gt_box_json",
-    "gt_count", "det_match", "spot_u", "spot_v", "spot_err_px", "point_err_deg", "lat_capture_ms", "lat_inference_ms",
+    "gt_count", "det_match", "range_m", "range_source", "gt_range_m", "spot_u", "spot_v", "spot_err_px", "point_err_deg", "lat_capture_ms", "lat_inference_ms",
     "lat_filter_ms", "lat_command_ms", "lat_slew_ms", "lat_total_ms", "dropped",
 ]
 
