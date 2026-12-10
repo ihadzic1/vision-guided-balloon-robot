@@ -480,6 +480,15 @@ class CoppeliaSession:
         else:
             plane = kin.intersect_plane(origin, direction, self.cfg.fusion.plane_x)
             self.shot = plane[1] if plane is not None else None
+        # Move the spot object now, before the next sensor read, so the
+        # rendered image actually contains it this frame.
+        if getattr(self, "laser_spot", None) is not None and self.shot is not None:
+            try:
+                self.sim.setObjectPosition(
+                    self.laser_spot, np.asarray(self.shot, dtype=float).tolist(), self.sim.handle_world
+                )
+            except Exception:
+                pass
 
     def clear_shot(self) -> None:
         self.shot = None

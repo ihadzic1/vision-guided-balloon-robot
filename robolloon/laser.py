@@ -31,7 +31,10 @@ def detect_spot(frame: np.ndarray, roi: tuple[int, int, int, int] | None = None,
     """Find the white-hot laser core.
 
     The balloon highlight is deliberately light red and saturated, so a
-    low-saturation, very bright blob is the spot and nothing else.
+    low-saturation, very bright blob is the spot and nothing else. In the TCP
+    view the spot sits on the balloon surface, where it merges with the red
+    mask used for detection; the brightest low-saturation core inside the
+    balloon contour is therefore searched first, then the whole ROI.
     """
     if frame is None or frame.size == 0:
         return None
@@ -58,7 +61,20 @@ def detect_spot(frame: np.ndarray, roi: tuple[int, int, int, int] | None = None,
         candidate = Spot(float(u), float(v), area, min(1.0, area / 30.0))
         if best is None or candidate.area > best.area:
             best = candidate
-    return best
+    if best is not None:
+        return best
+    # Fallback: brightest low-saturation pixel cluster. Catches the merged
+    # spot-on-balloon case where white core touches the red contour.
+    sat = hsv[:, :, 1].astype(np.int16)
+    val = hsv[:, :, 2]
+    core = (sat < 90) & (val >= 200)
+    if not np.any(core):
+        return None
+    ys, xs = np.nonzero(core)
+    weights = val[ys, xs].astype(float)
+    u = float(np.average(xs, weights=weights)) + x0
+    v = float(np.average(ys, weights=weights)) + y0
+    return Spot(u, v, float(len(xs)), min(1.0, len(xs) / 30.0))
 
 
 def beam(q: Sequence[float], geo: kin.Geometry) -> tuple[np.ndarray, np.ndarray]:

@@ -138,6 +138,19 @@ def _fixed_views(rig: CameraRig, primary: str, cfg) -> list[str]:
     return [name for name in rig.views if name != primary]
 
 
+def _associate(fused_point, observations: dict[str, list[Observation]], rig: CameraRig,
+               q, geo: kin.Geometry) -> list[tuple[str, Observation]]:
+    """Other-view observations whose rays pass near ``fused_point``."""
+    used: list[tuple[str, Observation]] = []
+    for name, items in observations.items():
+        for obs in items:
+            ray = rig.ray(name, obs.u, obs.v, q, geo)
+            if kin.ray_distance(fused_point, *ray) < 0.10:
+                used.append((name, obs))
+                break
+    return used
+
+
 def estimate_target(primary: Observation, observations: dict[str, list[Observation]],
                     rig: CameraRig, geo: kin.Geometry, q: Sequence[float], cfg,
                     true_radius: float) -> FusedTarget | None:
@@ -163,7 +176,20 @@ def estimate_target(primary: Observation, observations: dict[str, list[Observati
             candidates.append((result, other))
 
     if candidates:
-        best, best_other = min(candidates, key=lambda item: item[0].residual)
+        # Associate by plausibility against the primary radius range, not
+        # raw residual alone: wrong-balloon pairs can have tiny residual yet
+        # land far off the primary ray. Score = distance from the primary
+        # radius-range point (metres) + residual (metres).
+        radius_range = kin.range_from_radius(rig.intrinsics(primary.view)[0, 0], true_radius, primary.radius_px)
+        if radius_range is not None and np.isfinite(radius_range):
+            expected = origin + direction * float(radius_range)
+        else:
+            expected = origin + direction * 1.0
+
+        def _score(item):
+            return float(np.linalg.norm(item[0].point - expected)) + item[0].residual
+
+        best, best_other = min(candidates, key=_score)
         used = [(primary.view, primary), (best_other.view, best_other)]
         point = best.point
         # Extend with a third view when its ray also passes through the point.

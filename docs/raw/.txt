@@ -1,1 +1,0 @@
-# Here should go all official reports in .md format, while outside raw folder should be just official reports in docx that are templated and ready for send.

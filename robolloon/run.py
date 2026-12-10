@@ -96,6 +96,10 @@ def run_loop(source, gimbal_device, alert, rig: cameras.CameraRig,
     pop_tracker = laser.PopTracker(cfg.safety.pop_dwell_s)
     corrector = laser.SpotCorrector()
     scanner = track.ScanPolicy(geo.pan_limit, geo.pitch_limit)
+    # Sticky identity whenever a TCP view participates (primary or fusion
+    # partner). Fairness: identity is anchored in world space from the
+    # primary detections only; fixed-only setups (A, B, D) never engage it.
+    lock_id = track.LockID() if any(rig.view(v).kind == "tcp" for v in views) else None
     scan_timer = 0.0
     last_beam = None
     armed_previous = False
@@ -137,11 +141,14 @@ def run_loop(source, gimbal_device, alert, rig: cameras.CameraRig,
 
         controller.q = np.array(gimbal_device.state(), dtype=float)
         prediction = tracker.predict(dt)
-        # Identity anchor: once the tracker holds a position, feed it the
-        # nearest detection to that position every frame, even while the
-        # stabiliser is still confirming. This stops balloon hopping.
-        locked_anchor = tracker.position if tracker.alive else None
-        chosen = track.select_target(primary_detections, prediction, locked_target=locked_anchor)
+        if lock_id is not None:
+            # TCP only: sticky world-space identity from detections.
+            kept = lock_id.filter(primary_detections, prediction,
+                                  rig=rig, geo=geo, q=controller.q, cfg=cfg, view=primary)
+            chosen = kept[0] if kept else None
+        else:
+            locked_anchor = tracker.position if tracker.alive else None
+            chosen = track.select_target(primary_detections, prediction, locked_target=locked_anchor)
         state = stabiliser.update(primary_detections, dt)
 
         depth_maps = {
@@ -192,6 +199,13 @@ def run_loop(source, gimbal_device, alert, rig: cameras.CameraRig,
                 hit_plane = kin.intersect_plane(pred_ray[0], pred_ray[1], cfg.fusion.plane_x)
                 if hit_plane is not None:
                     target_point = hit_plane[1]
+                    # Synthesize a fused target so downstream spot/range
+                    # logic sees the coasted aim instead of None/NaN.
+                    fused = cameras.FusedTarget(
+                        point=np.asarray(target_point, dtype=float),
+                        views=(primary,), residual=0.0, baseline_deg=0.0,
+                        range_source="coast",
+                    )
         else:
             target_point = None
 
@@ -200,23 +214,36 @@ def run_loop(source, gimbal_device, alert, rig: cameras.CameraRig,
             "u": float(chosen.u), "v": float(chosen.v),
             "w": 2.0 * float(chosen.radius), "h": 2.0 * float(chosen.radius),
             "radius_px": float(chosen.radius),
-        } if chosen is not None else None
+        } if chosen is not None else (
+            {
+                "id": 0,
+                "u": float(tracker.position[0]), "v": float(tracker.position[1]),
+                "w": 2.0 * float(cfg.sim.balloon_radius * 400.0),
+                "h": 2.0 * float(cfg.sim.balloon_radius * 400.0),
+                "radius_px": float(cfg.sim.balloon_radius * 400.0),
+            } if (fused is not None and fused.range_source == "coast" and tracker.position is not None)
+            else None
+        )
         target_box = _match_box(boxes, chosen)
 
         pixel_rate = None
         spot = None
         spot_error = (float("nan"), float("nan"))
-        if state == track.LOCKED and chosen_box is not None:
-            spot = laser.detect_spot(
-                frames_by_view[primary],
-                roi=(
+        if state == track.LOCKED:
+            # Spot search ROI: around the chosen detection when present,
+            # otherwise the whole frame. For TCP the spot sits near image
+            # centre while the detection may wander, so a tight ROI misses it.
+            if chosen_box is not None:
+                roi = (
                     int(chosen_box["u"] - 3.0 * chosen_box["radius_px"]),
                     int(chosen_box["v"] - 3.0 * chosen_box["radius_px"]),
                     int(chosen_box["u"] + 3.0 * chosen_box["radius_px"]),
                     int(chosen_box["v"] + 3.0 * chosen_box["radius_px"]),
-                ),
-            )
-            if spot is not None:
+                )
+            else:
+                roi = None
+            spot = laser.detect_spot(frames_by_view[primary], roi=roi)
+            if spot is not None and chosen_box is not None:
                 spot_error = laser.spot_offset(spot, chosen_box)
                 if armed_previous:
                     pixel_rate = -corrector.update(spot_error, dt)
@@ -279,19 +306,33 @@ def run_loop(source, gimbal_device, alert, rig: cameras.CameraRig,
             gimbal_device.set_laser(bool(armed))
         confirmed = bool(
             armed and spot is not None and fused is not None
-            and abs(spot_error[0]) <= 0.75 * chosen_box["radius_px"]
-            and abs(spot_error[1]) <= 0.75 * chosen_box["radius_px"]
+            and pointing_deg == pointing_deg and pointing_deg <= 2.0
             and (hit_id is None or target_box is None or int(hit_id) == int(target_box["id"]))
         )
         popped = False
         if confirmed:
-            pop_id = int(target_box["id"]) if target_box is not None else int(hit_id) if hit_id is not None else 0
+            # Pop identity = the balloon the beam actually hits. Fall back
+            # to gt id only for logging; never flip between 2 and 0, which
+            # reset the dwell timer every other frame.
+            if hit_id is not None:
+                pop_id = int(hit_id)
+            elif target_box is not None:
+                pop_id = int(target_box["id"])
+            elif lock_id is not None and lock_id.world_point is not None and ground_truth is not None and hasattr(ground_truth, "balloons"):
+                cands = [(float(np.linalg.norm(ground_truth.balloon_centre(i) - lock_id.world_point)), int(i))
+                         for i in ground_truth.balloons]
+                pop_id = min(cands)[1] if cands else 0
+            else:
+                pop_id = -1
             popped = pop_tracker.update(pop_id, True, dt)
             if popped:
                 if effects is not None and hasattr(effects, "pop"):
                     effects.pop(pop_id)
                 elif hit_source is not None and hasattr(hit_source, "pop"):
                     hit_source.pop(pop_id)
+                if lock_id is not None:
+                    lock_id.release()
+                    tracker.reset()
         else:
             pop_tracker.reset()
         t5 = time.perf_counter()

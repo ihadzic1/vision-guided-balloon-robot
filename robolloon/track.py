@@ -13,6 +13,8 @@ from dataclasses import dataclass
 
 import numpy as np
 
+from robolloon import kinematics as kin
+
 SEARCHING = "SEARCHING"
 TRACKING = "TRACKING"
 LOCKED = "LOCKED"
@@ -62,6 +64,7 @@ class Tracker:
     alpha: float = 0.5
     beta: float = 0.15
     max_coast: int = 5
+    jump_limit: float = 250.0
 
     def __post_init__(self) -> None:
         self.position: np.ndarray | None = None
@@ -97,8 +100,14 @@ class Tracker:
         else:
             predicted = self.position + self.velocity * dt
             residual = measurement - predicted
-            self.position = predicted + self.alpha * residual
-            self.velocity = self.velocity + (self.beta * residual) / dt
+            if float(np.linalg.norm(residual)) > self.jump_limit:
+                # Different balloon far away: snap. Without this the alpha-beta
+                # filter crawls across the image and never re-converges.
+                self.position = measurement.copy()
+                self.velocity = np.zeros(2)
+            else:
+                self.position = predicted + self.alpha * residual
+                self.velocity = self.velocity + (self.beta * residual) / dt
         self.coast = 0
         self.updates += 1
         return self.position.copy()
@@ -135,6 +144,120 @@ def select_target(detections, prediction: np.ndarray | None, locked_target=None,
             return detections[index]
         return None
     return max(detections, key=lambda d: d.area)
+
+
+class LockID:
+    """Sticky balloon identity for the tool-mounted (TCP) camera.
+
+    Fairness rule: identity comes only from detections. The first balloon
+    seen while searching becomes the lock. Identity is anchored in **world
+    coordinates** (each detection projected through its camera ray to a 3D
+    point), because TCP pixels swing every aim step and pixel anchoring
+    oscillates between balloons. While locked, only that balloon is fed to
+    the tracker/estimator; other detections are ignored. The lock releases
+    only on pop, on tracker coast expiry, or when no detection is near the
+    locked world point for ``miss_limit`` consecutive frames. Fixed cameras
+    do not use this class, so their behaviour is unchanged.
+    """
+
+    def __init__(self, max_jump: float = 250.0, miss_limit: int = 30, world_jump_m: float = 0.18):
+        self.max_jump = float(max_jump)
+        self.miss_limit = int(miss_limit)
+        self.world_jump_m = float(world_jump_m)
+        self.active = False
+        self.anchor = None
+        self.world_point = None
+        self.misses = 0
+
+    def reset(self) -> None:
+        self.active = False
+        self.anchor = None
+        self.world_point = None
+        self.misses = 0
+
+    def _world(self, detection, rig, geo, q, cfg, view):
+        # Fused 3D point (radius/depth range), not the plane intersection:
+        # plane error at TCP angles exceeds the identity gate.
+        obs = None
+        try:
+            from robolloon import cameras as cam_module
+
+            obs = cam_module.Observation.from_detection(view, detection)
+            fused = cam_module.estimate_target(obs, {view: [obs]}, rig, geo, q, cfg, cfg.sim.balloon_radius)
+            if fused is not None:
+                return np.asarray(fused.point, dtype=float)
+        except Exception:
+            pass
+        ray = rig.ray(view, float(detection.u), float(detection.v), q, geo)
+        hit = kin.intersect_plane(ray[0], ray[1], cfg.fusion.plane_x)
+        if hit is None:
+            return None
+        return hit[1]
+
+    def filter(self, detections, prediction, rig=None, geo=None, q=None, cfg=None, view=None):
+        """Return [chosen] or []. Acquires on first sight, sticks after."""
+        if not detections:
+            if self.active:
+                self.misses += 1
+                if self.misses >= self.miss_limit:
+                    self.reset()
+            return []
+        use_world = rig is not None and geo is not None and q is not None and cfg is not None and view is not None
+        if use_world:
+            worlds = [self._world(d, rig, geo, q, cfg, view) for d in detections]
+            if not self.active:
+                centre = np.array([320.0, 240.0])
+                near = [d for d in detections if np.hypot(d.u - centre[0], d.v - centre[1]) <= 160.0]
+                pool_idx = [i for i, d in enumerate(detections) if d in near] if near else list(range(len(detections)))
+                best_i = max(pool_idx, key=lambda i: detections[i].area)
+                chosen = detections[best_i]
+                self.active = True
+                self.world_point = worlds[best_i].copy() if worlds[best_i] is not None else None
+                self.anchor = np.array([float(chosen.u), float(chosen.v)], dtype=float)
+                self.misses = 0
+                return [chosen]
+            if self.world_point is not None:
+                dists = [float(np.linalg.norm(w - self.world_point)) if w is not None else float("inf") for w in worlds]
+                index = int(np.argmin(dists))
+                if dists[index] <= self.world_jump_m:
+                    self.misses = 0
+                    self.world_point = worlds[index].copy()
+                    self.anchor = np.array([float(detections[index].u), float(detections[index].v)], dtype=float)
+                    return [detections[index]]
+                # Locked balloon not reliably re-detected this frame (merged
+                # blobs / radius jitter). Keep the coasted tracker target
+                # instead of feeding a wrong-balloon detection: the caller
+                # aims at the prediction, which is the honest TCP behaviour.
+                self.misses += 1
+                if self.misses >= self.miss_limit:
+                    self.reset()
+                return []
+            # Fall through to pixel anchoring when world point unavailable.
+        if not self.active:
+            centre = np.array([320.0, 240.0])
+            near = [d for d in detections if np.hypot(d.u - centre[0], d.v - centre[1]) <= 160.0]
+            pool = near if near else detections
+            chosen = max(pool, key=lambda d: d.area)
+            self.active = True
+            self.anchor = np.array([float(chosen.u), float(chosen.v)], dtype=float)
+            self.misses = 0
+            return [chosen]
+        anchor = prediction if prediction is not None else self.anchor
+        if anchor is None:
+            anchor = self.anchor
+        distances = [float(np.hypot(d.u - anchor[0], d.v - anchor[1])) for d in detections]
+        index = int(np.argmin(distances))
+        if distances[index] <= self.max_jump:
+            self.misses = 0
+            self.anchor = np.array([float(detections[index].u), float(detections[index].v)], dtype=float)
+            return [detections[index]]
+        self.misses += 1
+        if self.misses >= self.miss_limit:
+            self.reset()
+        return []
+
+    def release(self) -> None:
+        self.reset()
 
 
 class ScanPolicy:
